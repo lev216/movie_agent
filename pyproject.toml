@@ -1,0 +1,44 @@
+[project]
+name = "movie-agent"
+version = "0.1.0"
+description = "Агент по фильмам: OpenRouter + TMDB, трейсинг в Langfuse"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28,<1",
+    "langchain>=1.6,<2",
+    "langchain-core>=1.9,<2",
+    "langchain-openrouter>=0.3,<0.4",
+    "langfuse>=5.3,<6",
+    "openrouter>=1.3,<2",
+    "pydantic>=2,<3",
+    "python-dotenv>=1.0,<2",
+]
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest>=9",
+    "ruff",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+files = ["src"]
+explicit_package_bases = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
