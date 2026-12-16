@@ -1,16 +1,22 @@
 """Диалог с агентом в терминале: python -m src.main"""
 
+import contextlib
 import logging
 import sys
+
+from openrouter.errors import OpenRouterError
 
 from .agent import MovieAgent
 from .config import ConfigError, load_settings
 from .errors import AgentError
-from .llm import LLM_ERRORS, create_model, describe_error
+from .llm import LLM_ERRORS, create_model, describe_error, error_reason
 from .observability import create_langfuse, setup_logging
 from .omdb import OMDbClient
 from .tmdb import TMDBClient
 from .tools import ToolContext
+
+with contextlib.suppress(ImportError):
+    import readline  # noqa: F401
 
 log = logging.getLogger(f"{__package__}.cli")
 
@@ -19,11 +25,17 @@ GREETING = """\
 /new - новый диалог, /exit - выход."""
 
 
+def clean_input(text: str) -> str:
+    """Убирает обрывки символов, которые терминал оставляет после стирания кириллицы."""
+    raw = text.encode("utf-8", "surrogateescape")
+    return raw.decode("utf-8", "ignore").strip()
+
+
 def chat(agent: MovieAgent) -> None:
     print(GREETING)
     while True:
         try:
-            text = input("\nВы: ").strip()
+            text = clean_input(input("\nВы: "))
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -41,7 +53,8 @@ def chat(agent: MovieAgent) -> None:
             log.warning("%s", error)
             print(f"\nАгент: {error}")
         except LLM_ERRORS as error:
-            log.error("Сбой OpenRouter: %s", type(error).__name__)
+            reason = error_reason(error) if isinstance(error, OpenRouterError) else error
+            log.error("Сбой OpenRouter: %s: %s", type(error).__name__, reason)
             print(f"\n{describe_error(error)}")
         except KeyboardInterrupt:
             print("\nЗапрос прерван.")

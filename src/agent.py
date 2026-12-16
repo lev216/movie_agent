@@ -5,13 +5,18 @@ from datetime import date
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ModelCallLimitMiddleware,
+    ModelRetryMiddleware,
+)
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AnyMessage, HumanMessage
 from langfuse import Langfuse, propagate_attributes
 
 from .errors import AgentError
+from .llm import LIMIT_RETRIES, LIMIT_RETRY_DELAY, is_temporary_limit
 from .observability import ObservabilityMiddleware, log_answer, log_question
 from .tools import TOOLS, ToolContext
 
@@ -45,7 +50,6 @@ SYSTEM_PROMPT = """\
 
 
 class MovieAgent:
-
     def __init__(self, model: BaseChatModel, context: ToolContext, langfuse: Langfuse):
         self._model = model
         self._context = context
@@ -56,15 +60,23 @@ class MovieAgent:
         """Начать новый диалог с чистой памятью."""
         self.session_id = str(uuid.uuid4())
         self.messages: list[AnyMessage] = []
+        middleware: list[AgentMiddleware[Any, Any, Any]] = [
+            ModelCallLimitMiddleware(run_limit=MAX_STEPS, exit_behavior="error"),
+            ObservabilityMiddleware(self._langfuse),
+            ModelRetryMiddleware(
+                max_retries=LIMIT_RETRIES,
+                retry_on=is_temporary_limit,
+                on_failure="error",
+                initial_delay=LIMIT_RETRY_DELAY,
+                jitter=False,
+            ),
+        ]
         self._agent: Any = create_agent(
             self._model,
             TOOLS,
             system_prompt=SYSTEM_PROMPT.format(today=date.today().isoformat()),
             context_schema=ToolContext,
-            middleware=[
-                ModelCallLimitMiddleware(run_limit=MAX_STEPS, exit_behavior="error"),
-                ObservabilityMiddleware(self._langfuse),
-            ],
+            middleware=middleware,
         )
 
     def ask(self, text: str) -> str:
