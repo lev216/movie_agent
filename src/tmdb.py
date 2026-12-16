@@ -132,9 +132,33 @@ class TMDBClient:
             f"/movie/{movie_id}", append_to_response="credits,external_ids", language=language
         )
 
-    def person_ids(self, name: str) -> set[int]:
+    def search_people(self, name: str) -> list[dict]:
         """Поиск TMDB понимает имена и на русском, и на латинице."""
-        return {p["id"] for p in self.get("/search/person", query=name)["results"]}
+        return self.get("/search/person", query=name, include_adult="false")["results"]
+
+    def person_ids(self, name: str) -> set[int]:
+        return {p["id"] for p in self.search_people(name)}
+
+    def person(self, person_id: int) -> dict:
+        return self.get(f"/person/{person_id}")
+
+    def movie_credits(self, person_id: int) -> dict:
+        """Фильмография: cast - роли, crew - работа в съёмочной группе, в том числе режиссура."""
+        return self.get(f"/person/{person_id}/movie_credits")
+
+    def recommendations(self, movie_id: int, pages: int = 2) -> list[dict]:
+        """Фильмы, которые TMDB советует посмотреть после этого, по убыванию сходства."""
+        found: list[dict] = []
+        for page in range(1, pages + 1):
+            data = self.get(f"/movie/{movie_id}/recommendations", page=page)
+            found += data["results"]
+            if page >= data["total_pages"]:
+                break
+        return found
+
+    def similar(self, movie_id: int) -> list[dict]:
+        """Похожие по жанрам и ключевым словам. Запасной вариант, если рекомендаций нет."""
+        return self.get(f"/movie/{movie_id}/similar")["results"]
 
     def keyword_id(self, name: str) -> int | None:
         results = self.get("/search/keyword", query=name)["results"]

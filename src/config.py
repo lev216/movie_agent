@@ -23,6 +23,7 @@ class Settings:
     langfuse_public_key: str | None
     langfuse_secret_key: str | None
     langfuse_base_url: str
+    database_url: str | None
 
 
 def _required(name: str, hint: str) -> str:
@@ -46,4 +47,5 @@ def load_settings() -> Settings:
         langfuse_public_key=os.environ.get("LANGFUSE_PUBLIC_KEY") or None,
         langfuse_secret_key=os.environ.get("LANGFUSE_SECRET_KEY") or None,
         langfuse_base_url=os.environ.get("LANGFUSE_BASE_URL") or "https://cloud.langfuse.com",
+        database_url=os.environ.get("DATABASE_URL") or None,
     )

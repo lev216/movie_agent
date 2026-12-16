@@ -1,4 +1,4 @@
-"""Три инструмента агента. Схему для модели LangChain строит из сигнатуры и docstring."""
+"""Инструменты агента. Схему для модели LangChain строит из сигнатуры и docstring."""
 
 import re
 from calendar import monthrange
@@ -23,6 +23,16 @@ OBSCURE_VOTES = 10
 
 VOTE_THRESHOLDS = (1000, 300, 100, 30, 10)
 ENOUGH_RESULTS = 20
+
+# Фильм или человек с той же строкой поиска считается равноправным вариантом, если у него
+# не меньше этой доли голосов (популярности) лидера. Иначе берём лидера без уточнений.
+MOVIE_RIVAL_SHARE = 0.1
+PERSON_RIVAL_SHARE = 0.5
+# В фильмографии сначала идут известные фильмы: у них не меньше этой доли голосов
+# самого популярного фильма человека. Остальные следуют за ними, тоже по рейтингу.
+WELL_KNOWN_SHARE = 0.05
+RECOMMENDATION_PAGES = 2
+SELF_ROLE = re.compile(r"\b(?:self|himself|herself|себя)\b", re.IGNORECASE)
 
 GENRE_NAMES = {genre_id: name for name, genre_id in GENRES.items()}
 
@@ -332,23 +342,229 @@ def _best(tmdb: TMDBClient, filters: dict[str, Any], offset: int) -> dict:
         movies = movies[start : start + BATCH]
 
     return {
-        "movies": [
-            {
-                "position": offset + number,
-                "tmdb_id": m["id"],
-                "title": m["title"],
-                "original_title": m["original_title"],
-                "year": _year(m),
-                "genres": [GENRE_NAMES[g] for g in m["genre_ids"] if g in GENRE_NAMES],
-                "overview": m["overview"] or None,
-                **_rating(m),
-            }
-            for number, m in enumerate(movies, start=1)
-        ],
+        "movies": [_brief(m, offset + number) for number, m in enumerate(movies, start=1)],
         "total": total,
         "min_votes": min_votes,
         "next_offset": last_needed if last_needed < total else None,
     }
+
+
+def _brief(movie: dict, position: int) -> dict:
+    """Фильм в подборке: всё, что есть в списках TMDB без отдельного запроса за деталями."""
+    return {
+        "position": position,
+        "tmdb_id": movie["id"],
+        "title": movie["title"],
+        "original_title": movie["original_title"],
+        "year": _year(movie),
+        "genres": [GENRE_NAMES[g] for g in movie["genre_ids"] if g in GENRE_NAMES],
+        "overview": movie["overview"] or None,
+        **_rating(movie),
+    }
+
+
+def _paged(movies: list[dict], offset: int | None, **extra: Callable[[dict], Any]) -> dict:
+    """Порция из BATCH фильмов уже отсортированного списка. extra - дополнительные поля."""
+    offset = offset or 0
+    if offset < 0:
+        raise ToolInputError("offset не может быть отрицательным")
+    batch = movies[offset : offset + BATCH]
+    end = offset + len(batch)
+    return {
+        "movies": [
+            {**_brief(m, offset + number), **{key: get(m) for key, get in extra.items()}}
+            for number, m in enumerate(batch, start=1)
+        ],
+        "total": len(movies),
+        "next_offset": end if end < len(movies) else None,
+    }
+
+
+@tool
+def similar_movies(
+    runtime: Runtime,
+    title: Annotated[
+        str | None, Field(description="Название фильма на русском или языке оригинала, без года.")
+    ] = None,
+    year: Annotated[int | None, Field(description="Год выхода, если известен.")] = None,
+    tmdb_id: Annotated[
+        int | None,
+        Field(description="Точный id фильма из прошлых результатов инструментов."),
+    ] = None,
+    offset: Offset = None,
+) -> dict:
+    """Подбирает фильмы, похожие на указанный, по 5 за раз.
+
+    Это рекомендации TMDB: фильмы, которые нравятся тем же зрителям, по убыванию сходства.
+    В based_on указан фильм, для которого подобраны похожие. Если фильм уже встречался
+    в диалоге, передавай его tmdb_id. Если по названию подходит несколько фильмов, вернёт
+    status=ambiguous: спроси пользователя, какой нужен, и вызови снова с tmdb_id.
+    """
+    context = runtime.context
+    tmdb = context.tmdb
+    if tmdb_id is None:
+        if not title or not title.strip():
+            raise ToolInputError("Нужно название фильма или tmdb_id")
+        found = _movie_by_title(tmdb, title, year)
+        if "status" in found:
+            return found
+        base = found
+    else:
+        base = tmdb.movie(tmdb_id)
+
+    today = context.today().isoformat()
+    movies = _released(tmdb.recommendations(base["id"], RECOMMENDATION_PAGES), today)
+    if not movies:
+        movies = _released(tmdb.similar(base["id"]), today)
+    known = [m for m in movies if m["id"] != base["id"] and m["vote_count"] >= OBSCURE_VOTES]
+    return {
+        "based_on": {"tmdb_id": base["id"], "title": base["title"], "year": _year(base)},
+        **_paged(known, offset),
+    }
+
+
+def _movie_by_title(tmdb: TMDBClient, title: str, year: int | None) -> dict:
+    """Самый известный фильм с таким названием или status=ambiguous, если таких несколько."""
+    found = tmdb.search_movies(title, year, pages=1)
+    if not found:
+        return {"status": "not_found", "hint": "Попробуй оригинальное название."}
+    wanted = _normalize(title)
+    same_title = [
+        m for m in found if wanted in (_normalize(m["title"]), _normalize(m["original_title"]))
+    ]
+    pool = sorted(same_title or found, key=lambda m: m["vote_count"], reverse=True)
+    leader = pool[0]
+    rivals = [
+        m
+        for m in pool[1:]
+        if m["vote_count"] >= max(OBSCURE_VOTES, leader["vote_count"] * MOVIE_RIVAL_SHARE)
+    ]
+    if not rivals:
+        return leader
+    return {
+        "status": "ambiguous",
+        "options": [
+            {
+                "tmdb_id": m["id"],
+                "title": m["title"],
+                "original_title": m["original_title"],
+                "year": _year(m),
+                "overview": m["overview"] or None,
+            }
+            for m in [leader, *rivals][:MAX_OPTIONS]
+        ],
+    }
+
+
+Name = Annotated[str, Field(description="Имя на русском или латиницей, можно только фамилию.")]
+PersonId = Annotated[
+    int | None,
+    Field(description="Точный person_id из прошлых результатов, если людей было несколько."),
+]
+
+
+@tool
+def director_movies(
+    name: Name, runtime: Runtime, person_id: PersonId = None, offset: Offset = None
+) -> dict:
+    """Возвращает лучшие по рейтингу фильмы режиссёра, по 5 за раз.
+
+    Сначала идут его известные фильмы, затем малоизвестные. Если под имя подходит несколько
+    людей, вернёт status=ambiguous: спроси пользователя, кто нужен, и вызови снова с person_id.
+    """
+    return _person_movies(runtime.context, name, person_id, offset, "Directing")
+
+
+@tool
+def actor_movies(
+    name: Name, runtime: Runtime, person_id: PersonId = None, offset: Offset = None
+) -> dict:
+    """Возвращает лучшие по рейтингу фильмы с актёром или актрисой, по 5 за раз.
+
+    У каждого фильма указана роль. Сначала идут известные фильмы, затем малоизвестные.
+    Если под имя подходит несколько людей, вернёт status=ambiguous: спроси пользователя,
+    кто нужен, и вызови снова с person_id.
+    """
+    return _person_movies(runtime.context, name, person_id, offset, "Acting")
+
+
+def _person_movies(
+    context: ToolContext, name: str, person_id: int | None, offset: int | None, department: str
+) -> dict:
+    tmdb = context.tmdb
+    if person_id is not None:
+        person = tmdb.person(person_id)
+    else:
+        if not name.strip():
+            raise ToolInputError("Нужно имя или person_id")
+        found = _person_by_name(tmdb, name, department)
+        if "status" in found:
+            return found
+        person = found
+
+    credits = tmdb.movie_credits(person["id"])
+    if department == "Directing":
+        works = [m for m in credits["crew"] if m.get("job") == "Director"]
+        extra: dict[str, Callable[[dict], Any]] = {}
+    else:
+        works = [m for m in credits["cast"] if not SELF_ROLE.search(m.get("character") or "")]
+        extra = {"character": lambda m: m.get("character") or None}
+
+    unique = list({m["id"]: m for m in works}.values())
+    movies = _released(unique, context.today().isoformat())
+    about = {"person_id": person["id"], "name": person["name"]}
+    if not movies:
+        role = "режиссёр" if department == "Directing" else "актёр"
+        return {
+            "status": "not_found",
+            "person": about,
+            "hint": f"В TMDB нет фильмов, где {role} - этот человек.",
+        }
+    return {"person": about, **_paged(_by_rating(movies), offset, **extra)}
+
+
+def _person_by_name(tmdb: TMDBClient, name: str, department: str) -> dict:
+    people = tmdb.search_people(name)
+    if not people:
+        return {"status": "not_found", "hint": "Попробуй написать имя латиницей."}
+    fitting = [p for p in people if p.get("known_for_department") == department] or people
+    fitting.sort(key=lambda p: p.get("popularity", 0), reverse=True)
+    leader = fitting[0]
+    rivals = [
+        p
+        for p in fitting[1:]
+        if p.get("popularity", 0) >= leader.get("popularity", 0) * PERSON_RIVAL_SHARE
+    ]
+    if not rivals:
+        return leader
+    return {
+        "status": "ambiguous",
+        "options": [
+            {
+                "person_id": p["id"],
+                "name": p["name"],
+                "department": p.get("known_for_department"),
+                "known_for": [w.get("title") or w.get("name") for w in p.get("known_for", [])[:3]],
+            }
+            for p in [leader, *rivals][:MAX_OPTIONS]
+        ],
+    }
+
+
+def _by_rating(movies: list[dict]) -> list[dict]:
+    """По рейтингу внутри трёх ступеней: известные фильмы, малоизвестные, почти без оценок."""
+    most_votes = max(m["vote_count"] for m in movies)
+    well_known = max(OBSCURE_VOTES, most_votes * WELL_KNOWN_SHARE)
+
+    def tier(movie: dict) -> int:
+        votes = movie["vote_count"]
+        return 0 if votes >= well_known else 1 if votes >= OBSCURE_VOTES else 2
+
+    return sorted(movies, key=lambda m: (tier(m), -m["vote_average"]))
+
+
+def _released(movies: list[dict], today: str) -> list[dict]:
+    return [m for m in movies if m.get("release_date") and m["release_date"] <= today]
 
 
 def _normalize(text: str) -> str:
@@ -390,4 +606,11 @@ def _months_before(day: date, months: int) -> date:
     return date(year, month, min(day.day, monthrange(year, month)[1]))
 
 
-TOOLS = [find_movie, search_by_theme, top_movies_by_period]
+TOOLS = [
+    find_movie,
+    search_by_theme,
+    top_movies_by_period,
+    similar_movies,
+    director_movies,
+    actor_movies,
+]

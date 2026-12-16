@@ -29,6 +29,22 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: movie_agent
+          POSTGRES_PASSWORD: movie_agent
+          POSTGRES_DB: movie_agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U movie_agent"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      TEST_DATABASE_URL: postgresql://movie_agent:movie_agent@localhost:5432/movie_agent
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

@@ -4,12 +4,14 @@ import contextlib
 import logging
 import sys
 
+from langchain_core.messages import HumanMessage
 from openrouter.errors import OpenRouterError
 
 from .agent import MovieAgent
 from .config import ConfigError, load_settings
 from .errors import AgentError
 from .llm import LLM_ERRORS, create_model, describe_error, error_reason
+from .memory import MEMORY_ERRORS, last_thread, open_memory
 from .observability import create_langfuse, setup_logging
 from .omdb import OMDbClient
 from .tmdb import TMDBClient
@@ -31,8 +33,22 @@ def clean_input(text: str) -> str:
     return raw.decode("utf-8", "ignore").strip()
 
 
+def resume_note(agent: MovieAgent) -> str | None:
+    questions = [m.text for m in agent.messages if isinstance(m, HumanMessage)]
+    if not questions:
+        return None
+    last = questions[-1] if len(questions[-1]) <= 80 else questions[-1][:79] + "…"
+    return (
+        f"Продолжаем прошлый диалог: вопросов {len(questions)}, последний - «{last}». "
+        "/new - начать новый."
+    )
+
+
 def chat(agent: MovieAgent) -> None:
     print(GREETING)
+    note = resume_note(agent)
+    if note:
+        print(note)
     while True:
         try:
             text = clean_input(input("\nВы: "))
@@ -56,6 +72,9 @@ def chat(agent: MovieAgent) -> None:
             reason = error_reason(error) if isinstance(error, OpenRouterError) else error
             log.error("Сбой OpenRouter: %s: %s", type(error).__name__, reason)
             print(f"\n{describe_error(error)}")
+        except MEMORY_ERRORS as error:
+            log.error("Сбой базы памяти: %s: %s", type(error).__name__, error)
+            print("\nНет связи с базой, где хранится диалог. Проверьте, что Postgres запущен.")
         except KeyboardInterrupt:
             print("\nЗапрос прерван.")
 
@@ -75,7 +94,14 @@ def main() -> int:
     if not settings.omdb_api_key:
         log.info("OMDB_API_KEY не задан, карточки будут без наград")
     try:
-        chat(MovieAgent(model, ToolContext(tmdb, omdb), langfuse))
+        with open_memory(settings.database_url) as memory:
+            agent = MovieAgent(
+                model, ToolContext(tmdb, omdb), langfuse, memory, thread_id=last_thread(memory)
+            )
+            chat(agent)
+    except ConfigError as error:
+        print(error, file=sys.stderr)
+        return 1
     finally:
         langfuse.flush()
         tmdb.close()

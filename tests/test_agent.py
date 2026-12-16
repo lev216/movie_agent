@@ -1,18 +1,24 @@
 import json
 import logging
+import os
+import uuid
 
 import httpx
+import psycopg
 import pytest
 from fakes import FakeOpenRouter, call, calls, movie, text
 from langfuse import Langfuse
 from openrouter.errors import OpenRouterError
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from test_tools import make_context
 
 from src.agent import MAX_STEPS, MovieAgent
 from src.errors import AgentError
 from src.llm import create_model, describe_error
-from src.main import clean_input
+from src.main import clean_input, resume_note
+from src.memory import last_thread, open_memory
 from src.observability import setup_logging
 
 EXPORTER = InMemorySpanExporter()
@@ -39,6 +45,35 @@ def make_agent(*replies, movies=()):
     return MovieAgent(server.model, context, LANGFUSE), server
 
 
+def restart(server, memory):
+    """Новый запуск программы: новый агент на том же хранилище продолжает последний диалог."""
+    context, _ = make_context([])
+    return MovieAgent(server.model, context, LANGFUSE, memory, thread_id=last_thread(memory))
+
+
+def roles_and_texts(request):
+    return [(m["role"], m.get("content")) for m in request["messages"][1:]]
+
+
+@pytest.fixture(params=["memory", "postgres"])
+def memory(request):
+    if request.param == "memory":
+        with open_memory(None) as saver:
+            yield saver
+        return
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("TEST_DATABASE_URL не задан")
+    schema = f"test_{uuid.uuid4().hex}"
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            with open_memory(make_conninfo(url, options=f"-c search_path={schema}")) as saver:
+                yield saver
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
 def test_tool_result_goes_back_to_model():
     agent, server = make_agent(
         calls(call("find_movie", {"title": "Дюна"})),
@@ -61,6 +96,9 @@ def test_request_uses_configured_model_and_tools():
         "find_movie",
         "search_by_theme",
         "top_movies_by_period",
+        "similar_movies",
+        "director_movies",
+        "actor_movies",
     ]
 
 
@@ -71,11 +109,11 @@ def test_dialog_memory_and_reset():
     messages = server.requests[1]["messages"]
     assert [m["role"] for m in messages] == ["system", "user", "assistant", "user"]
     assert messages[1]["content"] == "первый"
-    session = agent.session_id
+    session = agent.thread_id
     agent.reset()
     agent.ask("третий")
     assert len(server.requests[2]["messages"]) == 2
-    assert agent.session_id != session
+    assert agent.thread_id != session
 
 
 def test_reasoning_is_returned_unchanged():
@@ -267,9 +305,60 @@ def test_langfuse_trace_structure():
         "llm-step-2": "generation",
     }
     for span in (root, *spans.values()):
-        assert span.attributes["session.id"] == agent.session_id
+        assert span.attributes["session.id"] == agent.thread_id
 
     attributes = spans["llm-step-1"].attributes
     usage = json.loads(attributes["langfuse.observation.usage_details"])
     assert usage == {"input": 6, "input_cached_tokens": 4, "output": 5}
     assert json.loads(attributes["langfuse.observation.cost_details"]) == {"total": 0.002}
+
+
+def test_dialog_continues_after_restart(memory):
+    server = FakeOpenRouter(text("один"), text("два"), text("три"))
+    first = restart(server, memory)
+    first.reset()
+    first.ask("первый")
+
+    second = restart(server, memory)
+    assert second.thread_id == first.thread_id
+    assert "первый" in resume_note(second)
+    second.ask("второй")
+    assert roles_and_texts(server.requests[1]) == [
+        ("user", "первый"),
+        ("assistant", "один"),
+        ("user", "второй"),
+    ]
+
+    second.reset()
+    second.ask("с нуля")
+    assert roles_and_texts(server.requests[2]) == [("user", "с нуля")]
+    assert restart(server, memory).thread_id == second.thread_id
+
+
+def test_failed_turns_do_not_reach_history(memory, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    server = FakeOpenRouter(
+        text("один"),
+        calls(TOP_1994),
+        httpx.Response(500, json={}),
+        httpx.Response(500, json={}),
+        text("два"),
+    )
+    agent = restart(server, memory)
+    agent.reset()
+    agent.ask("первый")
+    for question in ("сорвётся на инструменте", "сорвётся сразу"):
+        with pytest.raises(OpenRouterError):
+            agent.ask(question)
+    assert agent.ask("второй") == "два"
+    assert roles_and_texts(server.requests[-1]) == [
+        ("user", "первый"),
+        ("assistant", "один"),
+        ("user", "второй"),
+    ]
+    assert [m.text for m in restart(server, memory).messages] == ["первый", "один", "второй", "два"]
+
+
+def test_new_dialog_has_no_resume_note():
+    agent, _ = make_agent()
+    assert resume_note(agent) is None
